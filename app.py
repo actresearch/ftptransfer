@@ -1,7 +1,7 @@
 from O365 import Account, FileSystemTokenBackend, mailbox, MSGraphProtocol
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import json
 import os
@@ -40,7 +40,7 @@ SCRIPTS_PATH = Path(os.getenv('SCRIPTS_PATH', str(MOUNTS_ROOT / 'mlp')))
 FLASK_HOST = os.getenv('FLASK_HOST', '0.0.0.0')
 FLASK_PORT = int(os.getenv('FLASK_PORT', '5000'))
 AUTH_CHECK_INTERVAL = int(os.getenv('AUTH_CHECK_INTERVAL') or '300')
-O365_AUTH_TIMEOUT = int(os.getenv('O365_AUTH_TIMEOUT') or '20')
+O365_AUTH_TIMEOUT = max(1, int(os.getenv('O365_AUTH_TIMEOUT') or '20'))
 STREAM_POLL_INTERVAL = int(os.getenv('STREAM_POLL_INTERVAL') or '60')
 POLL_ERROR_BACKOFF_SECONDS = max(
     STREAM_POLL_INTERVAL,
@@ -118,16 +118,21 @@ token_backend = FileSystemTokenBackend(token_path=str(TOKEN_PATH), token_filenam
 account = None
 if O365_CONFIGURED:
     account = Account(credentials, auth_flow_type='credentials', tenant_id=TENANT_ID,
-                      token_backend=token_backend)
+                      token_backend=token_backend,
+                      timeout=(min(5, O365_AUTH_TIMEOUT / 3), O365_AUTH_TIMEOUT / 2))
 else:
     print("ERROR: O365_CLIENT_ID, O365_CLIENT_SECRET, and O365_TENANT_ID must be set", flush=True)
 
 auth_lock = threading.Lock()
 auth_executor = ThreadPoolExecutor(max_workers=1)
+auth_future = None
+auth_failures = 0
 last_auth_check = 0
 last_auth_ok = False
 last_auth_error = None
 service_state_lock = threading.Lock()
+MAILBOX_FAILURES = {"not_authenticated", "connection_failed", "mailbox_poll_failed"}
+TRANSFER_FAILURES = {"script_missing", "script_failed", "script_timeout", "transfer_failed", "message_move_failed", "error"}
 service_state = {
     "last_stream_heartbeat": None,
     "last_poll_started": None,
@@ -137,9 +142,37 @@ service_state = {
     "last_poll_success": None,
     "last_matching_email": None,
     "last_transfer_success": None,
+    "last_mailbox_error": None,
     "last_transfer_error": None,
     "recent_events": [],
 }
+
+
+def event_time(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+        return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+    except (ValueError, TypeError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def error_slot(event):
+    status = event.get("status")
+    if status in MAILBOX_FAILURES or (status == "error" and event.get("message") == "Mailbox poll failed"):
+        return "last_mailbox_error", "last_poll_success"
+    if status in TRANSFER_FAILURES:
+        return "last_transfer_error", "last_transfer_success"
+    return None, None
+
+
+def record_failure(event):
+    error_key, success_key = error_slot(event)
+    if error_key is None:
+        return
+    timestamp = event_time(event.get("timestamp"))
+    current_error = service_state[error_key] or {}
+    if timestamp > event_time(service_state[success_key]) and timestamp >= event_time(current_error.get("timestamp")):
+        service_state[error_key] = {key: event[key] for key in ("timestamp", "status", "message")}
 
 
 def load_service_state():
@@ -152,6 +185,12 @@ def load_service_state():
     for key in service_state:
         if key in payload:
             service_state[key] = payload[key]
+    if "last_mailbox_error" not in payload:
+        service_state["last_transfer_error"] = None
+        recent = payload.get("recent_events") or []
+        for event in [*recent, payload.get("last_transfer_error")]:
+            if isinstance(event, dict) and all(key in event for key in ("timestamp", "status", "message")):
+                record_failure(event)
 
 
 def persist_service_state(snapshot):
@@ -525,25 +564,25 @@ def record_service_event(event, payload):
             service_state["last_stream_heartbeat"] = timestamp
         if status == "poll_started":
             service_state["last_poll_started"] = timestamp
-        if status in {"poll_completed", "no_matching_messages"}:
+        if status in {"poll_completed", "no_matching_messages"} and event_time(timestamp) >= event_time(service_state["last_poll_success"]):
             service_state["last_poll_completed"] = timestamp
             service_state["last_poll_status"] = status
             service_state["last_poll_message"] = payload.get("message") or status
             service_state["last_poll_success"] = timestamp
-        if status in {"transfer_success", "script_ran", "message_moved"} and payload.get("ok") is not False:
+            mailbox_error = service_state["last_mailbox_error"] or {}
+            if event_time(timestamp) > event_time(mailbox_error.get("timestamp")):
+                service_state["last_mailbox_error"] = None
+        transfer_succeeded = status in {"transfer_success", "script_ran"} and payload.get("ok") is not False
+        if transfer_succeeded and event_time(timestamp) >= event_time(service_state["last_transfer_success"]):
             service_state["last_transfer_success"] = timestamp
-            service_state["last_transfer_error"] = None
-        if status in {"not_authenticated", "connection_failed", "script_failed", "script_timeout", "transfer_failed", "error"}:
-            service_state["last_transfer_error"] = {
-                "timestamp": timestamp,
-                "status": status,
-                "message": payload.get("message") or payload.get("error") or status,
-            }
+            transfer_error = service_state["last_transfer_error"] or {}
+            if event_time(timestamp) > event_time(transfer_error.get("timestamp")):
+                service_state["last_transfer_error"] = None
+        record_failure(summary)
         if isinstance(payload.get("email"), dict):
             service_state["last_matching_email"] = payload["email"]
 
-        snapshot = json.loads(json.dumps(service_state))
-    persist_service_state(snapshot)
+        persist_service_state(service_state)
 
 
 def emit_recorded_sse(event, payload):
@@ -569,6 +608,7 @@ def service_status_payload():
         "last_poll_message": snapshot.get("last_poll_message"),
         "last_poll_success": snapshot.get("last_poll_success"),
         "last_transfer_success": snapshot.get("last_transfer_success"),
+        "last_mailbox_error": snapshot.get("last_mailbox_error"),
         "last_transfer_error": snapshot.get("last_transfer_error"),
         "last_stream_heartbeat": snapshot.get("last_stream_heartbeat"),
         "recent_events": snapshot.get("recent_events", [])[:25],
@@ -750,34 +790,48 @@ def message_text(message):
 
 
 def ensure_authenticated(force=False):
-    """Cache O365 auth checks so connected streams do not hammer MSAL."""
-    global last_auth_check, last_auth_ok, last_auth_error
+    """Reuse an in-flight request and retry failures sooner than the success cache expires."""
+    global auth_future, auth_failures, last_auth_check, last_auth_ok, last_auth_error
 
     if not O365_CONFIGURED or account is None:
         return False, "O365_CLIENT_ID, O365_CLIENT_SECRET, and O365_TENANT_ID must be set"
 
-    now = time.monotonic()
-    if not force and last_auth_check and now - last_auth_check < AUTH_CHECK_INTERVAL:
-        return last_auth_ok, last_auth_error
-
     with auth_lock:
-        now = time.monotonic()
-        if not force and last_auth_check and now - last_auth_check < AUTH_CHECK_INTERVAL:
+        if auth_future is None:
+            check_interval = AUTH_CHECK_INTERVAL
+            if auth_failures:
+                check_interval = min(check_interval, 15 * 2 ** min(auth_failures - 1, 2))
+            if not force and last_auth_check and time.monotonic() - last_auth_check < check_interval:
+                return last_auth_ok, last_auth_error
+            auth_future = auth_executor.submit(account.authenticate)
+        elif not auth_future.done():
             return last_auth_ok, last_auth_error
 
-        last_auth_check = now
         try:
-            future = auth_executor.submit(account.authenticate)
-            last_auth_ok = bool(future.result(timeout=O365_AUTH_TIMEOUT))
-            last_auth_error = None if last_auth_ok else "O365 authentication returned false"
+            last_auth_ok = bool(auth_future.result(timeout=O365_AUTH_TIMEOUT))
+            last_auth_error = None if last_auth_ok else "O365 token acquisition failed"
         except TimeoutError:
             last_auth_ok = False
             last_auth_error = f"O365 authentication timed out after {O365_AUTH_TIMEOUT} seconds"
-            print(f"ERROR: {last_auth_error}", flush=True)
+            if auth_future.done() and auth_future.exception() is not None:
+                auth_future = None
         except Exception as exc:
             last_auth_ok = False
-            last_auth_error = str(exc)
-            print(f"ERROR: O365 authentication failed: {exc}", flush=True)
+            auth_future = None
+            response = getattr(exc, "response", None)
+            status = f" HTTP {response.status_code}" if response is not None else ""
+            correlation = response.headers.get("x-ms-request-id") if response is not None else None
+            last_auth_error = f"O365 token acquisition failed: {type(exc).__name__}{status}"
+            if correlation:
+                print(f"O365 token request ID: {correlation}", flush=True)
+        else:
+            auth_future = None
+        last_auth_check = time.monotonic()
+        if last_auth_ok:
+            auth_failures = 0
+        else:
+            auth_failures += 1
+            print(f"ERROR: {last_auth_error}", flush=True)
 
         return last_auth_ok, last_auth_error
 
@@ -1052,7 +1106,7 @@ def poll_mailbox_once(emit=emit_noop):
         "timestamp": timestamp_now(),
     })
 
-    auth_payload = auth_status_payload(check_mailbox=True)
+    auth_payload = auth_status_payload()
     authenticated = auth_payload["authenticated"]
 
     if not authenticated:
@@ -1063,14 +1117,24 @@ def poll_mailbox_once(emit=emit_noop):
 
     yield emit("time", auth_payload)
 
-    mailbox_obj = account.mailbox(MAILBOX_USER)
-    inbox = mailbox_obj.inbox_folder()
-    destination = mailbox_obj.get_folder(folder_name=COMPLETED_FOLDER)
+    try:
+        mailbox_obj = account.mailbox(MAILBOX_USER)
+        inbox = mailbox_obj.inbox_folder()
+        destination = mailbox_obj.get_folder(folder_name=COMPLETED_FOLDER)
+        messages = list(inbox.get_messages(10))
+    except Exception as exc:
+        print(f"ERROR: O365 mailbox read failed: {type(exc).__name__}", flush=True)
+        yield emit("ftp_event", {
+            "status": "mailbox_poll_failed",
+            "message": "Mailbox poll failed",
+            "timestamp": timestamp_now(),
+        })
+        return
     messages_checked = 0
     matching_messages = 0
     claimed_messages = 0
 
-    for message in inbox.get_messages(10):
+    for message in messages:
         messages_checked += 1
         messagetocheck = message_text(message)
         print(f"Checking message: {messagetocheck}", flush=True)
@@ -1156,7 +1220,7 @@ def background_poll_loop():
                 print(f"ERROR: background poll failed: {exc}", flush=True)
                 record_service_event("ftp_event", {
                     "status": "error",
-                    "message": "Mailbox poll failed",
+                    "message": "FTP workflow failed after mailbox access",
                     "timestamp": timestamp_now(),
                 })
                 time.sleep(POLL_ERROR_BACKOFF_SECONDS)

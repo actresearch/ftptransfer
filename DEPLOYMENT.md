@@ -150,3 +150,32 @@ python watchdog_runner.py
 ```
 
 It restarts `app.py` when `.py`, `.txt`, or `.sh` files change.
+# FTP alert recovery
+
+ACT Research operates the FTP mailbox poller on Server1 in Portainer stack 58.
+The poller runs from `app.py` in the `ftptransfer` image. An Outlook message
+triggers report processing through the mounted transfer scripts. The service
+persists status beneath `MOUNTS_ROOT` or at `FTP_STATE_PATH`; the dashboard reads
+the authenticated `/status` endpoint using `FTP_STATUS_TOKEN`.
+
+A successful mailbox read resolves mailbox failures. A successful transfer
+resolves transfer failures. The status endpoint exposes these independently
+as `last_mailbox_error` and `last_transfer_error`. A mail move or successful
+poll does not clear a transfer failure. The next successful poll after an
+authentication timeout should leave the upload timestamp intact.
+
+`AUTH_CHECK_INTERVAL` controls successful authentication caching.
+`O365_AUTH_TIMEOUT` controls the wait for an authentication attempt and sets
+its per-request network timeouts. The service reuses an in-flight attempt
+and retries failed checks with a 15, 30, then 60 second minimum delay, capped
+by the configured cache interval. The mailbox poll interval controls when
+the poller next checks. Diagnostic output identifies token or mailbox
+failure and logs a request ID when the response supplies one.
+
+Deploy the reviewed GitHub Actions image by digest with the existing stack
+configuration, Redis, mounts and protected runtime variables. Back up the
+prior image reference, compose and persistent state first. Verify `/healthz`
+and a fresh successful poll through the dashboard. Test failure alerting
+with an isolated failing script and a clearly labelled alert. Restore the
+previous image pin if health or polling fails. When reverting across a
+state schema change, retain the current state alongside the backup.
