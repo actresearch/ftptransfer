@@ -150,7 +150,7 @@ python watchdog_runner.py
 ```
 
 It restarts `app.py` when `.py`, `.txt`, or `.sh` files change.
-# FTP alert recovery
+## FTP alert recovery
 
 ACT Research operates the FTP mailbox poller on Server1 in Portainer stack 58.
 The poller runs from `app.py` in the `ftptransfer` image. An Outlook message
@@ -179,3 +179,16 @@ and a fresh successful poll through the dashboard. Test failure alerting
 with an isolated failing script and a clearly labelled alert. Restore the
 previous image pin if health or polling fails. When reverting across a
 state schema change, retain the current state alongside the backup.
+
+Reviewed and deployed on 2026-12-04. Server1 runs
+[`f9e0cd9`](https://github.com/actresearch/ftptransfer/commit/f9e0cd9f83fbab4ee9c5777d1e3970e6a6b5377a)
+at digest `sha256:fac76ad5deee686abb5c55f138992ee9a301dc34b7572c49041f03a1160492f3`.
+Portainer stack 58's saved compose uses the same pin. The previous image
+reference, prior state and protected deployment backups are under
+`/var/backups/ftp-alert-recovery-20261204` on Server1. The rollback compose
+in stack 58's folder preserves the current runtime settings.
+
+Verification confirmed a fresh live mailbox read and the cleared status
+for the previously recovered Outlook timeout. An isolated OpenSSH SFTP
+upload failed against a local test destination and the deployed dashboard
+sent one labelled Zoom test alert with reason `ftp_failure`.
