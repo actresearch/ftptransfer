@@ -6,14 +6,17 @@ from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-with patch.dict(os.environ, {
-    "O365_CLIENT_ID": "",
-    "O365_CLIENT_SECRET": "",
-    "O365_TENANT_ID": "",
-    "BACKGROUND_POLL_ENABLED": "false",
-    "CONTAINER_DNS_REPAIR_ENABLED": "false",
-}):
-    import app
+with tempfile.TemporaryDirectory() as import_mounts:
+    with patch.dict(os.environ, {
+        "O365_CLIENT_ID": "",
+        "O365_CLIENT_SECRET": "",
+        "O365_TENANT_ID": "",
+        "MOUNTS_ROOT": import_mounts,
+        "PRELIMS_PATH": import_mounts,
+        "BACKGROUND_POLL_ENABLED": "false",
+        "CONTAINER_DNS_REPAIR_ENABLED": "false",
+    }):
+        import app
 
 
 class FtpRecoveryTests(unittest.TestCase):
